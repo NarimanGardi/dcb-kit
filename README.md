@@ -72,6 +72,49 @@ final class AcmeTelecom implements CarrierGateway
 }
 ```
 
+## Or configure one instead of coding it
+
+Most carriers are just a base URL + a status table. For those, skip the class —
+give `HttpCarrierGateway` a `Transport` (your HTTP client), a `StatusMap`, and the
+field names:
+
+```php
+use Gardi\DcbKit\{HttpCarrierGateway, CallbackUrl};
+use Gardi\DcbKit\Callbacks\{StatusMap, CallbackType};
+use Gardi\DcbKit\Contracts\Transport;
+
+// 1. The HTTP seam — wrap whatever client you use (Guzzle, Laravel Http, curl).
+final class GuzzleTransport implements Transport
+{
+    public function request(string $method, string $url, array $payload): array
+    {
+        // ...send it and return the decoded JSON response as an array
+    }
+}
+
+// 2. Configure the carrier — no subclass needed.
+$carriers->extend('acme', fn () => new HttpCarrierGateway(
+    name: 'acme',
+    baseUrl: $config['acme']['base_url'],        // <- your base URL
+    transport: new GuzzleTransport(),
+    statusMap: StatusMap::make([                  // <- this carrier's status codes
+        'ACTIVATION' => CallbackType::Subscribed,
+        'RENEWAL'    => CallbackType::Renewed,
+        'BILL_OK'    => CallbackType::Charged,
+        'NO_FUNDS'   => CallbackType::InsufficientBalance,
+        'CANCEL'     => CallbackType::Unsubscribed,
+    ]),
+    secret: $config['acme']['secret'],
+    callbackUrl: CallbackUrl::for($config['webhook_base'], 'acme'),
+    statusField: 'event',                         // <- which payload key holds the status
+    msisdnField: 'phone',
+));
+```
+
+Carriers with unusual request/response shapes `extend HttpCarrierGateway` and
+override just the method that differs — callback normalization and the signature
+check are inherited.
+
 ## Use it
 
 Register your carriers and resolve them by name:
@@ -101,18 +144,22 @@ See [`tests/FakeCarrier.php`](tests/FakeCarrier.php) for a complete reference ga
 ## What's in the box
 
 - `CarrierGateway` — the per-carrier interface.
+- `HttpCarrierGateway` — a configurable base: stand up a carrier from a base URL +
+  `StatusMap` + field names; override only the unusual bits.
 - `CarrierManager` — register/resolve carriers by name (eager or lazy).
-- `CallbackEvent` / `CallbackType` — normalized async notifications.
-- `Money`, `SubscriptionResult`, `ChargeResult` — small value objects.
+- `CallbackEvent` / `CallbackType` / `StatusMap` — normalized notifications + the
+  status table that feeds them.
+- `Transport` — the HTTP seam (bring your own client; keeps the kit dependency-free).
+- `Money`, `SubscriptionResult`, `ChargeResult`, `CallbackUrl` — small value objects.
 - `Signature` — constant-time HMAC verification for callbacks.
 
 ## Limitations
 
 Deliberately a toolkit, not a platform:
 
-- **No carrier adapters ship with it.** Carrier APIs are proprietary and under
-  contract — you write the adapter; this gives you the structure and the hard
-  parts (normalization, signatures).
+- **No real carrier adapters ship with it.** Carrier APIs are proprietary and
+  under contract. `HttpCarrierGateway` gets a standard one running from config;
+  unusual ones you finish by overriding a method.
 - **No built-in idempotency store.** You pass a `reference`; deduplicating it is
   your app's job (a unique index is usually enough).
 - **No retries / queueing.** Wrap calls in your own queue/worker as needed.
