@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.4.0
+
+Optional, composable resilience for production — all additive, nothing breaks.
+
+- Add `RetryingTransport` — a `Transport` decorator that retries transient
+  failures with exponential backoff. Retryability and the sleep are both
+  injectable (`retryOn`, `sleeper`), so it's scoped to your errors and tests
+  don't wait. Safe in front of charges because the `reference` is the carrier's
+  idempotency key.
+- Add `IdempotencyStore` (contract) + `InMemoryIdempotencyStore` +
+  `IdempotentGateway` — replay a charge already completed under a reference
+  instead of charging again. Failed charges are not remembered, so they can be
+  retried.
+- Add `WebhookHandler` — resolve the carrier, verify the raw body, decode, and
+  parse an incoming webhook in one call. Throws `InvalidCallbackSignatureException`
+  / `MalformedCallbackException` for the unhappy paths.
+
 ## v0.3.0
 
 Makes a config-defined carrier handle the things that actually vary between

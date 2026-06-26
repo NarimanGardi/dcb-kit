@@ -185,6 +185,60 @@ if ($gateway->verifyCallback($rawBody, $signature)) {
 
 See [`tests/FakeCarrier.php`](tests/FakeCarrier.php) for a complete reference gateway.
 
+## Resilience (optional)
+
+Three opt-in decorators cover the production concerns — all composable with the above.
+
+**Retry transient failures** — wrap your `Transport`. Retrying a charge is safe
+because the `reference` is the carrier's idempotency key, so the same reference is
+never a second charge:
+
+```php
+use Gardi\DcbKit\Transport\RetryingTransport;
+
+$transport = new RetryingTransport(
+    new GuzzleTransport(),
+    maxAttempts: 3,
+    baseDelayMs: 100,         // 100ms, then 200ms, then 400ms ... (exponential)
+    retryOn: fn (\Throwable $e) => $e instanceof MyTimeoutException,  // optional: scope it
+);
+```
+
+**Don't double-charge your own retries** — wrap a gateway with an
+`IdempotencyStore`. A charge already completed under a reference is replayed from
+the store instead of charged again (failed charges aren't remembered, so they can
+be retried):
+
+```php
+use Gardi\DcbKit\Idempotency\IdempotentGateway;
+
+$gateway = new IdempotentGateway($carriers->gateway('acme'), new RedisIdempotencyStore());
+$gateway->charge('9647501234567', Money::of(500, 'IQD'), 'order-42');  // safe to repeat
+```
+
+The shipped `InMemoryIdempotencyStore` is for tests / a single process — back the
+`IdempotencyStore` interface with Redis or a unique-indexed table in production.
+(This guards against *your app* repeating a charge; the in-flight case — you
+charged, the response was lost, you retry — is covered by the carrier's own
+reference idempotency.)
+
+**Handle a webhook in one call** — resolve the carrier, verify the raw body,
+decode, and parse:
+
+```php
+use Gardi\DcbKit\Webhooks\WebhookHandler;
+use Gardi\DcbKit\Exceptions\InvalidCallbackSignatureException;
+
+$handler = new WebhookHandler($carriers);
+
+try {
+    $event = $handler->handle($carrier, $request->getContent(), $request->header('X-Signature'));
+    // ... act on $event, then 200
+} catch (InvalidCallbackSignatureException) {
+    // 403 — spoofed or misconfigured
+}
+```
+
 ## What's in the box
 
 - `CarrierGateway` — the per-carrier interface.
@@ -201,6 +255,11 @@ See [`tests/FakeCarrier.php`](tests/FakeCarrier.php) for a complete reference ga
 - `Transport` — the HTTP seam (bring your own client; keeps the kit dependency-free).
 - `Money`, `SubscriptionResult`, `ChargeResult`, `CallbackUrl` — small value objects.
 - `Signature` — the constant-time HMAC primitive behind `HmacVerifier`.
+- `RetryingTransport` — a `Transport` decorator: retry transient failures with
+  exponential backoff.
+- `IdempotencyStore` + `IdempotentGateway` — dedupe charges by reference (ships an
+  in-memory store; bring your own for production).
+- `WebhookHandler` — resolve + verify + parse an incoming carrier webhook in one call.
 
 ## Limitations
 
@@ -209,9 +268,12 @@ Deliberately a toolkit, not a platform:
 - **No real carrier adapters ship with it.** Carrier APIs are proprietary and
   under contract. `HttpCarrierGateway` gets a standard one running from config;
   unusual ones you finish by overriding a method.
-- **No built-in idempotency store.** You pass a `reference`; deduplicating it is
-  your app's job (a unique index is usually enough).
-- **No retries / queueing.** Wrap calls in your own queue/worker as needed.
+- **Idempotency is opt-in, and the shipped store isn't persistent.**
+  `IdempotentGateway` dedupes charges by `reference`, but `InMemoryIdempotencyStore`
+  is single-process — back the `IdempotencyStore` interface with Redis or a
+  unique-indexed table in production.
+- **Retries, not queueing.** `RetryingTransport` handles transient failures;
+  durable async work (queues/workers) is still yours to wire.
 
 ## Development
 
