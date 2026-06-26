@@ -3,6 +3,7 @@
 namespace Gardi\DcbKit;
 
 use Gardi\DcbKit\Contracts\CarrierGateway;
+use Gardi\DcbKit\Contracts\Transport;
 use Gardi\DcbKit\Exceptions\UnknownCarrierException;
 
 /**
@@ -17,6 +18,26 @@ final class CarrierManager
 
     /** @var array<string, CarrierGateway> */
     private array $resolved = [];
+
+    /**
+     * Build a manager from a config array of HTTP carriers — the fully
+     * declarative path, no per-carrier classes. Each entry is the config
+     * HttpCarrierGateway::fromConfig() understands (base_url, statuses, auth,
+     * verifier, *_field, callback_url). Gateways are built lazily, sharing the
+     * one Transport you pass in.
+     *
+     * @param  array<string, array<string, mixed>>  $carriers
+     */
+    public static function fromArray(array $carriers, Transport $transport): self
+    {
+        $manager = new self();
+
+        foreach ($carriers as $name => $config) {
+            $manager->extend($name, fn () => HttpCarrierGateway::fromConfig($name, $config, $transport));
+        }
+
+        return $manager;
+    }
 
     public function register(CarrierGateway $gateway): void
     {

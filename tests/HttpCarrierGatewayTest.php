@@ -1,14 +1,18 @@
 <?php
 
+use Gardi\DcbKit\Auth\BearerAuth;
 use Gardi\DcbKit\Callbacks\CallbackType;
 use Gardi\DcbKit\Callbacks\StatusMap;
 use Gardi\DcbKit\CallbackUrl;
+use Gardi\DcbKit\Contracts\CallbackVerifier;
 use Gardi\DcbKit\HttpCarrierGateway;
 use Gardi\DcbKit\Money;
 use Gardi\DcbKit\Support\Signature;
 use Gardi\DcbKit\Tests\FakeTransport;
+use Gardi\DcbKit\Verification\HmacVerifier;
+use Gardi\DcbKit\Verification\NoVerification;
 
-function gateway(FakeTransport $transport, string $secret = 'topsecret'): HttpCarrierGateway
+function gateway(FakeTransport $transport, ?CallbackVerifier $verifier = null): HttpCarrierGateway
 {
     return new HttpCarrierGateway(
         name: 'acme',
@@ -18,7 +22,7 @@ function gateway(FakeTransport $transport, string $secret = 'topsecret'): HttpCa
             'BILL_OK' => CallbackType::Charged,
             'NO_FUNDS' => CallbackType::InsufficientBalance,
         ]),
-        secret: $secret,
+        verifier: $verifier ?? new HmacVerifier('topsecret'),
         callbackUrl: new CallbackUrl('https://app.test/webhooks/dcb/acme'),
         statusField: 'event',
         msisdnField: 'phone',
@@ -53,10 +57,49 @@ it('normalizes callbacks through the status map and configured fields', function
         ->and($event->msisdn)->toBe('9647501234567');
 });
 
-it('verifies a signed callback and fails closed with no secret', function () {
-    $payload = ['event' => 'BILL_OK', 'phone' => 'x'];
-    $signature = Signature::hmac((string) json_encode($payload), 'topsecret');
+it('verifies a signed callback against the raw body and rejects a tampered one', function () {
+    $rawBody = '{"event":"BILL_OK","phone":"x"}';
+    $signature = Signature::hmac($rawBody, 'topsecret');
 
-    expect(gateway(new FakeTransport(fn () => []))->verifyCallback($payload, $signature))->toBeTrue()
-        ->and(gateway(new FakeTransport(fn () => []), secret: '')->verifyCallback($payload, $signature))->toBeFalse();
+    expect(gateway(new FakeTransport(fn () => []))->verifyCallback($rawBody, $signature))->toBeTrue()
+        ->and(gateway(new FakeTransport(fn () => []))->verifyCallback($rawBody, 'deadbeef'))->toBeFalse();
+});
+
+it('applies the configured auth strategy to outgoing requests', function () {
+    $transport = new FakeTransport(fn () => ['success' => true]);
+
+    $charger = new HttpCarrierGateway(
+        name: 'acme',
+        baseUrl: 'https://api.acme.test',
+        transport: $transport,
+        statusMap: StatusMap::make([]),
+        verifier: new NoVerification(),
+        auth: new BearerAuth('tok_123'),
+    );
+
+    $charger->charge('9647501234567', Money::of(100, 'IQD'), 'ref');
+
+    expect($transport->calls[0]['headers']['Authorization'])->toBe('Bearer tok_123');
+});
+
+it('reads response and callback fields by dot path', function () {
+    $transport = new FakeTransport(fn () => ['data' => ['ok' => true, 'txn' => ['id' => 'txn_42']]]);
+
+    $nested = new HttpCarrierGateway(
+        name: 'nested',
+        baseUrl: 'https://api.nested.test',
+        transport: $transport,
+        statusMap: StatusMap::make(['BILL_OK' => CallbackType::Charged]),
+        verifier: new NoVerification(),
+        statusField: 'meta.event',
+        successField: 'data.ok',
+        transactionIdField: 'data.txn.id',
+    );
+
+    $result = $nested->charge('9647501234567', Money::of(100, 'IQD'), 'ref');
+    $event = $nested->parseCallback(['meta' => ['event' => 'BILL_OK'], 'msisdn' => '964750']);
+
+    expect($result->successful)->toBeTrue()
+        ->and($result->transactionId)->toBe('txn_42')
+        ->and($event->type)->toBe(CallbackType::Charged);
 });
