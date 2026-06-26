@@ -65,55 +65,99 @@ final class AcmeTelecom implements CarrierGateway
         return new CallbackEvent($type, $payload['msisdn'], raw: $payload);
     }
 
-    public function verifyCallback(array $payload, string $signature): bool
+    public function verifyCallback(string $rawBody, string $signature): bool
     {
-        return Signature::verify(json_encode($payload), $signature, $this->secret);
+        return Signature::verify($rawBody, $signature, $this->secret);
     }
 }
 ```
 
 ## Or configure one instead of coding it
 
-Most carriers are just a base URL + a status table. For those, skip the class —
-give `HttpCarrierGateway` a `Transport` (your HTTP client), a `StatusMap`, and the
-field names:
+Most carriers are just a base URL + a status table + an auth scheme + a signature
+scheme. For those, skip the class — hand `HttpCarrierGateway` the moving parts:
 
 ```php
 use Gardi\DcbKit\{HttpCarrierGateway, CallbackUrl};
 use Gardi\DcbKit\Callbacks\{StatusMap, CallbackType};
 use Gardi\DcbKit\Contracts\Transport;
+use Gardi\DcbKit\Auth\BearerAuth;
+use Gardi\DcbKit\Verification\HmacVerifier;
 
 // 1. The HTTP seam — wrap whatever client you use (Guzzle, Laravel Http, curl).
 final class GuzzleTransport implements Transport
 {
-    public function request(string $method, string $url, array $payload): array
+    public function request(string $method, string $url, array $payload, array $headers = []): array
     {
-        // ...send it and return the decoded JSON response as an array
+        // ...send it (with $headers) and return the decoded JSON response as an array
     }
 }
 
 // 2. Configure the carrier — no subclass needed.
 $carriers->extend('acme', fn () => new HttpCarrierGateway(
     name: 'acme',
-    baseUrl: $config['acme']['base_url'],        // <- your base URL
+    baseUrl: $config['acme']['base_url'],            // <- your base URL
     transport: new GuzzleTransport(),
-    statusMap: StatusMap::make([                  // <- this carrier's status codes
+    statusMap: StatusMap::make([                      // <- this carrier's status codes
         'ACTIVATION' => CallbackType::Subscribed,
         'RENEWAL'    => CallbackType::Renewed,
         'BILL_OK'    => CallbackType::Charged,
         'NO_FUNDS'   => CallbackType::InsufficientBalance,
         'CANCEL'     => CallbackType::Unsubscribed,
     ]),
-    secret: $config['acme']['secret'],
+    verifier: new HmacVerifier($config['acme']['secret']), // <- how callbacks are signed
+    auth: new BearerAuth($config['acme']['token']),        // <- how requests authenticate
     callbackUrl: CallbackUrl::for($config['webhook_base'], 'acme'),
-    statusField: 'event',                         // <- which payload key holds the status
+    statusField: 'event',                             // <- which payload key holds the status
     msisdnField: 'phone',
+    transactionIdField: 'data.txn.id',                // <- dot paths work for nested responses
 ));
 ```
 
-Carriers with unusual request/response shapes `extend HttpCarrierGateway` and
-override just the method that differs — callback normalization and the signature
-check are inherited.
+The pieces that vary most between carriers are all strategies you pick:
+
+- **Auth** (`Gardi\DcbKit\Auth\*`): `BearerAuth`, `ApiKeyAuth`, `BasicAuth`,
+  `QueryKeyAuth`, `NoAuth` — or implement `Authentication` for request signing.
+- **Callback verification** (`Gardi\DcbKit\Verification\*`): `HmacVerifier` (HMAC
+  of the raw body) or `NoVerification` — or implement `CallbackVerifier`.
+- **Field names** accept **dot paths** (`data.transaction.id`), so renamed and
+  nested response/callback shapes need no code.
+
+Carriers that still don't fit `extend HttpCarrierGateway` and override the one
+method that differs.
+
+### Or define every carrier in config
+
+When the carriers are config-shaped, build the whole manager from an array — no
+per-carrier code at all:
+
+```php
+use Gardi\DcbKit\CarrierManager;
+
+$carriers = CarrierManager::fromArray([
+    'acme' => [
+        'base_url'  => 'https://api.acme.test',
+        'auth'      => ['type' => 'bearer', 'token' => $config['acme']['token']],
+        'verifier'  => ['type' => 'hmac', 'secret' => $config['acme']['secret']],
+        'statuses'  => [
+            'ACTIVATION' => 'subscribed',
+            'BILL_OK'    => 'charged',
+            'NO_FUNDS'   => 'insufficient_balance',
+            'CANCEL'     => 'unsubscribed',
+        ],
+        'status_field'         => 'event',
+        'msisdn_field'         => 'phone',
+        'transaction_id_field' => 'data.txn.id',
+    ],
+    // 'mtn' => [ ... ], 'zain' => [ ... ]
+], new GuzzleTransport());
+
+$carriers->gateway('acme')->charge(/* ... */);
+```
+
+`auth.type` is one of `bearer` / `api_key` / `basic` / `query` / `none`;
+`verifier.type` is `hmac` / `none`. This maps straight onto a Laravel/Symfony
+config file — adding a carrier becomes a config edit, not a code deploy.
 
 ## Use it
 
@@ -130,9 +174,9 @@ $gateway = $carriers->gateway('acme');
 // $reference is your idempotency key — never charge the same one twice.
 $result = $gateway->charge('9647501234567', Money::of(500, 'IQD'), 'order-42');
 
-// In your webhook controller:
-if ($gateway->verifyCallback($payload, $signature)) {
-    $event = $gateway->parseCallback($payload);
+// In your webhook controller — verify the RAW body, then parse the decoded array:
+if ($gateway->verifyCallback($rawBody, $signature)) {
+    $event = $gateway->parseCallback($payload);   // $payload = json_decode($rawBody, true)
     if ($event->isSuccessful()) {
         // mark the subscription/charge as confirmed
     }
@@ -145,13 +189,18 @@ See [`tests/FakeCarrier.php`](tests/FakeCarrier.php) for a complete reference ga
 
 - `CarrierGateway` — the per-carrier interface.
 - `HttpCarrierGateway` — a configurable base: stand up a carrier from a base URL +
-  `StatusMap` + field names; override only the unusual bits.
-- `CarrierManager` — register/resolve carriers by name (eager or lazy).
+  `StatusMap` + auth + verifier + (dot-path) field names; override only the unusual bits.
+- `CarrierManager` — register/resolve carriers by name (eager or lazy), or
+  `CarrierManager::fromArray()` to build them all from one config array.
+- `Authentication` (`Auth\*`) — pluggable outgoing-request auth: bearer, API key,
+  basic, query key, or your own.
+- `CallbackVerifier` (`Verification\*`) — pluggable callback verification: HMAC of
+  the raw body, none, or your own.
 - `CallbackEvent` / `CallbackType` / `StatusMap` — normalized notifications + the
   status table that feeds them.
 - `Transport` — the HTTP seam (bring your own client; keeps the kit dependency-free).
 - `Money`, `SubscriptionResult`, `ChargeResult`, `CallbackUrl` — small value objects.
-- `Signature` — constant-time HMAC verification for callbacks.
+- `Signature` — the constant-time HMAC primitive behind `HmacVerifier`.
 
 ## Limitations
 
