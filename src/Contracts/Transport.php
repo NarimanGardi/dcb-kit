@@ -13,7 +13,8 @@ interface Transport
      * Send a request and return the decoded (associative) response body.
      *
      * @param  array<string, mixed>  $payload
+     * @param  array<string, string>  $headers
      * @return array<string, mixed>
      */
-    public function request(string $method, string $url, array $payload): array;
+    public function request(string $method, string $url, array $payload, array $headers = []): array;
 }
