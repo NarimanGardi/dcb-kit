@@ -37,9 +37,8 @@ interface CarrierGateway
     public function parseCallback(array $payload): CallbackEvent;
 
     /**
-     * Verify an incoming callback is genuinely from the carrier (anti-spoofing).
-     *
-     * @param  array<string, mixed>  $payload
+     * Verify an incoming callback is genuinely from the carrier, against the raw
+     * request body (the bytes the carrier signed).
      */
-    public function verifyCallback(array $payload, string $signature): bool;
+    public function verifyCallback(string $rawBody, string $signature): bool;
 }

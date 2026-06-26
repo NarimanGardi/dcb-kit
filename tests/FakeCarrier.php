@@ -65,8 +65,8 @@ final class FakeCarrier implements CarrierGateway
         );
     }
 
-    public function verifyCallback(array $payload, string $signature): bool
+    public function verifyCallback(string $rawBody, string $signature): bool
     {
-        return Signature::verify((string) json_encode($payload), $signature, $this->secret);
+        return Signature::verify($rawBody, $signature, $this->secret);
     }
 }
